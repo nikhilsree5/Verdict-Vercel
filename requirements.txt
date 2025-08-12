@@ -8,7 +8,8 @@ datasets
 pandas
 accelerate>=0.26.0
 pathlib
-docx
+python-docx
 PyPDF2
 werkzeug
+docker
 
