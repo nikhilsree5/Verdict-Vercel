@@ -1,66 +1,138 @@
-# Install dependencies before running:
-# pip install streamlit transformers torch
-
-import streamlit as st
+from flask import Flask, request, jsonify,send_from_directory
+import os
+from flask_cors import CORS
+import pandas as pd
 import torch
-from transformers import BertTokenizer, BertForSequenceClassification
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from pathlib import Path
+from io import BytesIO
+import docx
+import PyPDF2
+from werkzeug.datastructures import FileStorage
 
-# --------------------
-# 1️⃣ Load Model & Tokenizer
-# --------------------
-MODEL_NAME = "nlptown/bert-base-multilingual-uncased-sentiment"
-# For binary sentiment use: distilbert-base-uncased-finetuned-sst-2-english
 
-@st.cache_resource  # Cache model so it doesn't reload every time
+
+MODEL_NAME = "sangkm/go-emotions-fine-tuned-distilroberta"
+
 def load_model():
-    tokenizer = BertTokenizer.from_pretrained(MODEL_NAME)
-    model = BertForSequenceClassification.from_pretrained(MODEL_NAME)
-    return tokenizer, model
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME)
+        return tokenizer, model
 
 tokenizer, model = load_model()
 
-# --------------------
-# 2️⃣ Streamlit UI
-# --------------------
-st.title("📊 BERT Sentiment Analysis")
-st.write("Type a sentence below and see the sentiment prediction (1–5 stars).")
+def extract_text_from_file(file: FileStorage) -> str:
+    content = file.read()
+    ext = Path(file.filename).suffix.lower()
+    if ext == ".txt":
+        return content.decode("utf-8", errors="ignore")
+    if ext == ".docx":
+        doc = docx.Document(BytesIO(content))
+        return "\n".join(para.text for para in doc.paragraphs)
+    if ext == ".pdf":
+        text_chunks = []
+        reader = PyPDF2.PdfReader(BytesIO(content))
+        for page in reader.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text_chunks.append(page_text)
+        return "\n".join(text_chunks)
+    return "Unsupported file format"
 
-# Text input
-user_input = st.text_area("📝 Enter text here", "I love this product! It's amazing.")
 
-if st.button("Analyze Sentiment"):
-    if user_input.strip() == "":
-        st.warning("⚠️ Please enter some text.")
+
+app = Flask(__name__,static_folder='static')
+CORS(app)
+
+@app.route('/api/analyze_sms', methods=['POST'])
+def analyze_sms():
+    data = request.get_json()
+    text = data.get('text', '')
+
+    inputs = tokenizer(text, return_tensors="pt", truncation=True, padding=True, max_length=512)
+    outputs = model(**inputs)
+
+    probs = torch.softmax(outputs.logits, dim=1).flatten().tolist()
+    probs = [round(i * 100, 2) for i in probs]
+    emo_long = ["Admiration", "Amusement", "Anger", "Annoyance", "Approval", "Caring", "Confusion", "Curiosity",
+                "Desire", "Disappointment", "Disapproval", "Disgust", "Embarrassment", "Excitement", "Fear",
+                "Gratitude", "Grief", "Joy", "Love", "Nervousness", "Optimism", "Pride", "Realization", "Relief",
+                "Remorse", "Sadness", "Surprise", "Neutral"]
+    emo_dict_long = dict(zip(emo_long, probs))
+    emo = pd.DataFrame(emo_dict_long, index=['Emotions']).T
+
+    emo = emo.reset_index()
+    emo.columns = ["Emotion", "Percentage"]
+
+    emo_sorted = emo.sort_values(by='Percentage', ascending=False)
+    emo_sorted = emo_sorted[emo_sorted['Percentage'] > 1]
+    # print(emo_sorted)
+
+    sentiment_score = emo.loc[emo['Percentage'].idxmax()]['Percentage']
+    sentiment_label = emo.loc[emo['Percentage'].idxmax()]['Emotion']
+
+    emotions = [
+        {"emotion": row.Emotion, "prob": row.Percentage}
+        for _, row in emo_sorted.iterrows()
+    ]
+    # emotions = dict(zip(emo_sorted['Emotion'], emo_sorted['Percentage']))
+    # print(emotions)
+
+    return jsonify({
+        "Predicted_Sentiment": sentiment_label,
+        "cd": sentiment_score,
+        "emotions": emotions
+    })
+
+@app.route('/api/analyze_document', methods=['POST'])
+def analyze_document():
+    file = request.files['file']
+    # raw = file.read()
+    # encoding = chardet.detect(raw)['encoding']
+    # text = raw.decode(encoding)
+    text=extract_text_from_file(file)
+
+    # text = file.read().decode('utf-8')
+
+    inputs = tokenizer(text, return_tensors="pt", truncation=True, padding=True, max_length=512)
+    outputs = model(**inputs)
+
+    probs = torch.softmax(outputs.logits, dim=1).flatten().tolist()
+    probs = [round(i * 100, 2) for i in probs]
+    emo_long = ["Admiration", "Amusement", "Anger", "Annoyance", "Approval", "Caring", "Confusion", "Curiosity",
+                "Desire", "Disappointment", "Disapproval", "Disgust", "Embarrassment", "Excitement", "Fear",
+                "Gratitude", "Grief", "Joy", "Love", "Nervousness", "Optimism", "Pride", "Realization", "Relief",
+                "Remorse", "Sadness", "Surprise", "Neutral"]
+    emo_dict_long = dict(zip(emo_long, probs))
+    emo = pd.DataFrame(emo_dict_long, index=['Emotions']).T
+
+    emo = emo.reset_index()
+    emo.columns = ["Emotion", "Percentage"]
+
+    emo_sorted = emo.sort_values(by='Percentage', ascending=False)
+    emo_sorted = emo_sorted[emo_sorted['Percentage'] > 1]
+
+    sentiment_score = emo.loc[emo['Percentage'].idxmax()]['Percentage']
+    sentiment_label = emo.loc[emo['Percentage'].idxmax()]['Emotion']
+
+    # emotions = dict(zip(emo_sorted['Emotion'], emo_sorted['Percentage']))
+    emotions = [
+        {"emotion": row.Emotion, "prob": row.Percentage}
+        for _, row in emo_sorted.iterrows()
+    ]
+
+    return jsonify({
+        "Predicted_Sentiment": sentiment_label,
+        "cd": sentiment_score,
+        "emotions": emotions
+    })
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def serve(path):
+    if path != "" and os.path.exists(os.path.join(app.static_folder, path)):
+        return send_from_directory(app.static_folder, path)
     else:
-        # --------------------
-        # 3️⃣ Run inference
-        # --------------------
-        inputs = tokenizer(user_input, return_tensors="pt", truncation=True, padding=True, max_length=512)
+        return send_from_directory(app.static_folder, 'index.html')
 
-        with torch.no_grad():
-            outputs = model(**inputs)
-
-        logits = outputs.logits
-        predicted_class_id = torch.argmax(logits, dim=1).item()
-        sentiment_score = predicted_class_id + 1  # 1–5 stars
-
-        # --------------------
-        # 4️⃣ Display Result with Labels
-        # --------------------
-        sentiment_labels = {
-            1: "😠 Very Negative",
-            2: "🙁 Negative",
-            3: "😐 Neutral",
-            4: "🙂 Positive",
-            5: "🤩 Very Positive"
-        }
-
-        sentiment_label = sentiment_labels.get(sentiment_score, "Unknown")
-
-        st.success(f"🌟 Predicted Sentiment: **{sentiment_score} Stars - {sentiment_label}**")
-
-        # Optional: Show probabilities
-        probs = torch.softmax(logits, dim=1).flatten().tolist()
-        st.write("Confidence Scores:")
-        for i, p in enumerate(probs):
-            st.write(f"{i+1} ⭐ ({sentiment_labels[i+1]}): {p*100:.2f}%")
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', debug=True)
